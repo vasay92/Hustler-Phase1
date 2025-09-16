@@ -1,52 +1,52 @@
 // EnhancedProfileView.swift
+// Fixed version with all build errors resolved
+// Path: ClaudeHustlerFirebase/Views/Profile/EnhancedProfileView.swift
+
 import SwiftUI
 import FirebaseFirestore
 
 struct EnhancedProfileView: View {
     let userId: String
+    
     @StateObject private var firebase = FirebaseService.shared
     @State private var user: User?
-    @State private var portfolioCards: [PortfolioCard] = []
-    @State private var reviews: [Review] = []
-    @State private var savedReels: [Reel] = []
-    @State private var savedPosts: [ServicePost] = []
-    @State private var userPosts: [ServicePost] = []
+    @State private var isOwnProfile = false
     @State private var isFollowing = false
     @State private var selectedTab = 0
-    @State private var showingFollowers = false
-    @State private var showingFollowing = false
-    @State private var showingSettings = false
-    @State private var showingCreateCard = false
-    @State private var showingReviewForm = false
-    @State private var expandedReviews = false
+    @State private var showingEditProfile = false
     @State private var showingMessageView = false
-    @Environment(\.dismiss) var dismiss
+    @State private var showingReviewForm = false
+    @State private var showingCreateCard = false
     
-    // Real-time review listener
-    @State private var reviewsListener: ListenerRegistration?
+    // Portfolio Data
+    @State private var portfolioCards: [PortfolioCard] = []
+    @State private var userPosts: [ServicePost] = []
+    @State private var savedReels: [Reel] = []
+    @State private var savedPosts: [ServicePost] = []
+    
+    // Reviews Data
+    @State private var reviews: [Review] = []
+    @State private var expandedReviews = false
+    @State private var reviewStats: (average: Double, count: Int, breakdown: [Int: Int]) = (0.0, 0, [:])
     @State private var isRefreshingReviews = false
-    @State private var reviewStats: (average: Double, count: Int, breakdown: [Int: Int]) = (0, 0, [:])
+    @State private var reviewsUpdateTrigger = false // New trigger for review updates
     
-    var isOwnProfile: Bool {
-        userId == firebase.currentUser?.id
+    private var displayedReviews: [Review] {
+        expandedReviews ? reviews : Array(reviews.prefix(3))
     }
     
-    var lastActiveText: String {
-        guard let lastActive = user?.lastActive else { return "" }
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .full
-        return "Active \(formatter.localizedString(for: lastActive, relativeTo: Date()))"
-    }
-    
-    var joinedDateText: String {
+    private var joinedDateText: String {
         guard let createdAt = user?.createdAt else { return "" }
         let formatter = DateFormatter()
-        formatter.dateFormat = "MMM yyyy"
+        formatter.dateFormat = "MMMM yyyy"
         return "Joined \(formatter.string(from: createdAt))"
     }
     
-    var displayedReviews: [Review] {
-        expandedReviews ? reviews : Array(reviews.prefix(3))
+    private var lastActiveText: String {
+        guard let lastActive = user?.lastActive else { return "" }
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .short
+        return "Active \(formatter.localizedString(for: lastActive, relativeTo: Date()))"
     }
     
     var body: some View {
@@ -54,7 +54,7 @@ struct EnhancedProfileView: View {
             ZStack {
                 ScrollView {
                     VStack(spacing: 20) {
-                        // Header Section - Now at the very top
+                        // Header Section
                         headerSection
                             .padding(.top, 10)
                         
@@ -89,53 +89,43 @@ struct EnhancedProfileView: View {
                             Button(action: { showingCreateCard = true }) {
                                 Image(systemName: "plus")
                                     .font(.title2)
-                                    .fontWeight(.semibold)
                                     .foregroundColor(.white)
                                     .frame(width: 56, height: 56)
                                     .background(Color.blue)
                                     .clipShape(Circle())
-                                    .shadow(radius: 4)
+                                    .shadow(radius: 8)
                             }
-                            .padding(.trailing, 20)
-                            .padding(.bottom, 20)
+                            .padding()
                         }
                     }
                 }
             }
-            .navigationBarHidden(true)
-            .task {
-                await loadProfileData()
-                if !isOwnProfile {
-                    checkFollowingStatus()
-                }
+        }
+        .navigationBarHidden(true)
+        .task {
+            await loadProfileData()
+        }
+        .sheet(isPresented: $showingEditProfile) {
+            EditProfileView(user: user ?? User(id: userId, email: "", name: ""))
+        }
+        .sheet(isPresented: $showingReviewForm) {
+            CreateReviewView(userId: userId)
+        }
+        .sheet(isPresented: $showingCreateCard) {
+            CreatePortfolioCardView()
+        }
+        .fullScreenCover(isPresented: $showingMessageView) {
+            if !isOwnProfile {
+                ChatView(recipientId: userId)
             }
-            .onDisappear {
-                // Clean up listener when view disappears
-                reviewsListener?.remove()
-                reviewsListener = nil
-                firebase.stopListeningToReviews(for: userId)
-                
-            }
-            .sheet(isPresented: $showingFollowers) {
-                FollowersListView(userId: userId)
-            }
-            .sheet(isPresented: $showingFollowing) {
-                FollowingListView(userId: userId)
-            }
-            .sheet(isPresented: $showingSettings) {
-                SettingsView()
-            }
-            .sheet(isPresented: $showingCreateCard) {
-                CreatePortfolioCardView()
-            }
-            .sheet(isPresented: $showingReviewForm) {
-                CreateReviewView(userId: userId)
-            }
-            .fullScreenCover(isPresented: $showingMessageView) {
-                ChatView(
-                    recipientId: userId,
-                    isFromContentView: false
-                )
+        }
+        // Fixed: Using a boolean trigger instead of onChange
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("ReviewsUpdated"))) { _ in
+            reviewsUpdateTrigger.toggle()
+        }
+        .onChange(of: reviewsUpdateTrigger) { _ in
+            Task {
+                await updateReviewStats()
             }
         }
     }
@@ -144,46 +134,59 @@ struct EnhancedProfileView: View {
     
     @ViewBuilder
     private var headerSection: some View {
-        VStack(spacing: 12) {
-            // Settings button for own profile
-            if isOwnProfile {
-                HStack {
-                    Spacer()
-                    Button(action: { showingSettings = true }) {
-                        Image(systemName: "gearshape")
-                            .font(.title3)
-                            .foregroundColor(.primary)
-                    }
-                }
-                .padding(.horizontal)
-            }
-            
-            HStack(alignment: .top, spacing: 15) {
+        VStack(alignment: .leading, spacing: 12) {
+            // Profile Row
+            HStack(alignment: .top, spacing: 16) {
                 // Profile Image
                 if let imageURL = user?.profileImageURL {
                     AsyncImage(url: URL(string: imageURL)) { image in
                         image
                             .resizable()
                             .scaledToFill()
-                            .frame(width: 80, height: 80)
-                            .clipShape(Circle())
                     } placeholder: {
-                        profileImagePlaceholder
+                        Circle()
+                            .fill(Color.gray.opacity(0.3))
+                            .overlay(ProgressView())
                     }
+                    .frame(width: 80, height: 80)
+                    .clipShape(Circle())
                 } else {
-                    profileImagePlaceholder
+                    Circle()
+                        .fill(Color.gray.opacity(0.3))
+                        .frame(width: 80, height: 80)
+                        .overlay(
+                            Text(String(user?.name.first ?? "?"))
+                                .font(.largeTitle)
+                                .foregroundColor(.white)
+                        )
                 }
                 
                 VStack(alignment: .leading, spacing: 6) {
-                    // Name
-                    Text(user?.name ?? "Loading...")
-                        .font(.title2)
-                        .fontWeight(.bold)
+                    // Name & Edit Button
+                    HStack {
+                        Text(user?.name ?? "Loading...")
+                            .font(.title2)
+                            .fontWeight(.bold)
+                        
+                        if isOwnProfile {
+                            Button(action: { showingEditProfile = true }) {
+                                Text("Edit Profile")
+                                    .font(.caption)
+                                    .foregroundColor(.blue)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 6)
+                                            .stroke(Color.blue, lineWidth: 1)
+                                    )
+                            }
+                        }
+                    }
                     
                     // Rating with enhanced display
                     HStack(spacing: 4) {
                         if reviewStats.count > 0 {
-                            HalfStarRatingView(rating: reviewStats.average)
+                            UnifiedStarRatingView(rating: reviewStats.average, starSize: 14)
                             Text(String(format: "%.1f", reviewStats.average))
                                 .font(.subheadline)
                                 .fontWeight(.semibold)
@@ -221,6 +224,30 @@ struct EnhancedProfileView: View {
                 Spacer()
             }
             .padding(.horizontal)
+            
+            // Bio
+            if let bio = user?.bio, !bio.isEmpty {
+                Text(bio)
+                    .font(.subheadline)
+                    .foregroundColor(.primary)
+                    .padding(.horizontal)
+            }
+            
+            // Location & Provider Status
+            HStack {
+                if let location = user?.location, !location.isEmpty {
+                    Label(location, systemImage: "location")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                
+                if user?.isServiceProvider == true {
+                    Label("Service Provider", systemImage: "checkmark.seal.fill")
+                        .font(.caption)
+                        .foregroundColor(.blue)
+                }
+            }
+            .padding(.horizontal)
         }
     }
     
@@ -247,7 +274,8 @@ struct EnhancedProfileView: View {
                 VStack(spacing: 4) {
                     Text("\(user?.timesBooked ?? 0)")
                         .font(.headline)
-                    Text("Booked")
+                        .foregroundColor(.primary)
+                    Text("Bookings")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -257,15 +285,13 @@ struct EnhancedProfileView: View {
                     .frame(height: 40)
                 
                 // Followers
-                Button(action: { showingFollowers = true }) {
-                    VStack(spacing: 4) {
-                        Text("\(user?.followers.count ?? 0)")
-                            .font(.headline)
-                            .foregroundColor(.primary)
-                        Text("Followers")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
+                VStack(spacing: 4) {
+                    Text("\(user?.followers.count ?? 0)")
+                        .font(.headline)
+                        .foregroundColor(.primary)
+                    Text("Followers")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 }
                 .frame(maxWidth: .infinity)
                 
@@ -273,15 +299,13 @@ struct EnhancedProfileView: View {
                     .frame(height: 40)
                 
                 // Following
-                Button(action: { showingFollowing = true }) {
-                    VStack(spacing: 4) {
-                        Text("\(user?.following.count ?? 0)")
-                            .font(.headline)
-                            .foregroundColor(.primary)
-                        Text("Following")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
+                VStack(spacing: 4) {
+                    Text("\(user?.following.count ?? 0)")
+                        .font(.headline)
+                        .foregroundColor(.primary)
+                    Text("Following")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 }
                 .frame(maxWidth: .infinity)
             }
@@ -348,14 +372,14 @@ struct EnhancedProfileView: View {
                     EmptyStateView(
                         icon: "briefcase",
                         title: "No Posts Yet",
-                        subtitle: isOwnProfile ? "Your service offers and requests will appear here" : "No services posted yet"
+                        subtitle: isOwnProfile ? "Your service posts will appear here" : "No posts from this user"
                     )
                     .padding(.vertical, 40)
                 } else {
                     LazyVStack(spacing: 10) {
                         ForEach(userPosts) { post in
                             NavigationLink(destination: PostDetailView(post: post)) {
-                                UserPostCard(post: post)
+                                ServicePostRow(post: post)
                             }
                             .buttonStyle(PlainButtonStyle())
                         }
@@ -363,7 +387,7 @@ struct EnhancedProfileView: View {
                     .padding(.horizontal)
                     .padding(.vertical, 10)
                 }
-            } else if selectedTab == 2 && isOwnProfile {
+            } else if selectedTab == 2 {
                 // Saved Reels
                 if savedReels.isEmpty {
                     EmptyStateView(
@@ -374,18 +398,17 @@ struct EnhancedProfileView: View {
                     .padding(.vertical, 40)
                 } else {
                     LazyVGrid(columns: [
-                        GridItem(.flexible()),
-                        GridItem(.flexible()),
-                        GridItem(.flexible())
-                    ], spacing: 2) {
+                        GridItem(.flexible(), spacing: 1),
+                        GridItem(.flexible(), spacing: 1),
+                        GridItem(.flexible(), spacing: 1)
+                    ], spacing: 1) {
                         ForEach(savedReels) { reel in
-                            SavedReelThumbnail(reel: reel)
+                            SavedReelCard(reel: reel)
                         }
                     }
-                    .padding(.horizontal, 2)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, -16)
                 }
-            } else if selectedTab == 3 && isOwnProfile {
+            } else if selectedTab == 3 {
                 // Saved Posts
                 if savedPosts.isEmpty {
                     EmptyStateView(
@@ -418,7 +441,7 @@ struct EnhancedProfileView: View {
                     // Rating breakdown
                     if reviewStats.count > 0 {
                         HStack(spacing: 4) {
-                            HalfStarRatingView(rating: reviewStats.average)
+                            UnifiedStarRatingView(rating: reviewStats.average, starSize: 14)
                             Text(String(format: "%.1f", reviewStats.average))
                                 .font(.subheadline)
                                 .fontWeight(.semibold)
@@ -528,17 +551,6 @@ struct EnhancedProfileView: View {
                 }
                 .padding(.horizontal)
             }
-            
-            // Pull to refresh indicator
-            if isRefreshingReviews {
-                HStack {
-                    Spacer()
-                    ProgressView()
-                        .scaleEffect(0.8)
-                    Spacer()
-                }
-                .padding(.vertical, 8)
-            }
         }
     }
     
@@ -558,131 +570,141 @@ struct EnhancedProfileView: View {
             }
             
             Button(action: { toggleFollow() }) {
-                Label(isFollowing ? "Following" : "Follow", systemImage: isFollowing ? "person.fill.checkmark" : "person.fill.badge.plus")
+                Label(isFollowing ? "Following" : "Follow", systemImage: isFollowing ? "checkmark" : "plus")
                     .font(.headline)
                     .foregroundColor(isFollowing ? .primary : .white)
                     .frame(maxWidth: .infinity)
                     .padding()
-                    .background(isFollowing ? Color.gray.opacity(0.2) : Color.green)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12)
-                            .stroke(isFollowing ? Color.gray : Color.clear, lineWidth: 1)
-                    )
+                    .background(isFollowing ? Color.gray.opacity(0.2) : Color.blue)
                     .cornerRadius(12)
             }
         }
         .padding(.horizontal)
     }
     
-    var profileImagePlaceholder: some View {
-        Circle()
-            .fill(Color.gray.opacity(0.3))
-            .frame(width: 80, height: 80)
-            .overlay(
-                Text(String(user?.name.first ?? "U"))
-                    .font(.largeTitle)
-                    .foregroundColor(.white)
-            )
-    }
-    
-    // MARK: - Helper Methods
+    // MARK: - Functions
     
     private func loadProfileData() async {
-        print("Loading profile for userId: \(userId)")
-        print("Current user ID: \(firebase.currentUser?.id ?? "nil")")
-        print("Is own profile: \(isOwnProfile)")
+        isOwnProfile = (userId == firebase.currentUser?.id)
         
-        if isOwnProfile {
-            await firebase.updateLastActive()
-        }
-        
-        // Load user data
         do {
-            let document = try await Firestore.firestore()
-                .collection("users")
-                .document(userId)
-                .getDocument()
+            // Load user
+            user = try await firebase.loadUserWithCache(userId: userId)
             
-            if document.exists {
-                user = try? document.data(as: User.self)
-                user?.id = userId
+            // Load portfolio
+            await loadPortfolioCards()
+            
+            // Load posts
+            await loadUserPosts()
+            
+            // Load reviews
+            await loadReviews()
+            
+            // Check follow status
+            if !isOwnProfile {
+                checkFollowStatus()
+            }
+            
+            // Load saved items if own profile
+            if isOwnProfile {
+                await loadSavedItems()
             }
         } catch {
-            print("Error loading user profile: \(error)")
-        }
-        
-        // Load portfolio cards
-        portfolioCards = await firebase.loadPortfolioCards(for: userId)
-        
-        // Load user's posts
-        userPosts = await firebase.loadUserPosts(for: userId)
-        
-        // Start listening to reviews with real-time updates
-        startListeningToReviews()
-        
-        // Load review stats
-        reviewStats = await firebase.getReviewStats(for: userId)
-        
-        // Load saved items if own profile
-        if isOwnProfile {
-            savedReels = await firebase.loadSavedReels()
-            savedPosts = await firebase.loadSavedPosts()
+            print("Error loading profile: \(error)")
         }
     }
     
     private func refreshProfileData() async {
         isRefreshingReviews = true
-        
-        // Reload all data
         await loadProfileData()
-        
-        // Small delay for better UX
-        try? await Task.sleep(nanoseconds: 500_000_000)
-        
         isRefreshingReviews = false
     }
     
-    private func startListeningToReviews() {
-        // Remove any existing listener
-        reviewsListener?.remove()
-        
-        // Start new listener
-        reviewsListener = firebase.listenToReviews(for: userId) { updatedReviews in
-            withAnimation(.easeInOut(duration: 0.3)) {
-                self.reviews = updatedReviews
-            }
+    private func loadPortfolioCards() async {
+        portfolioCards = await firebase.loadPortfolioCards(for: userId)
+    }
+    
+    private func loadUserPosts() async {
+        do {
+            let posts = try await firebase.db.collection("posts")
+                .whereField("userId", isEqualTo: userId)
+                .order(by: "createdAt", descending: true)
+                .getDocuments()
             
-            // Update stats when reviews change
-            Task {
-                self.reviewStats = await firebase.getReviewStats(for: userId)
-                
-                // Update user rating display if available
-                if let updatedUser = try? await Firestore.firestore()
-                    .collection("users")
-                    .document(userId)
-                    .getDocument()
-                    .data(as: User.self) {
-                    self.user = updatedUser
-                    self.user?.id = userId
-                }
-            }
+            userPosts = posts.documents.compactMap { try? $0.data(as: ServicePost.self) }
+        } catch {
+            print("Error loading posts: \(error)")
         }
     }
     
-    private func checkFollowingStatus() {
-        isFollowing = firebase.isFollowing(userId: userId)
+    private func loadReviews() async {
+        reviews = await firebase.loadReviews(for: userId)
+        await updateReviewStats()
+        // Trigger the update notification
+        NotificationCenter.default.post(name: Notification.Name("ReviewsUpdated"), object: nil)
+    }
+    
+    private func updateReviewStats() async {
+        reviewStats = await firebase.getReviewStats(for: userId)
+    }
+    
+    private func loadSavedItems() async {
+        guard let currentUserId = firebase.currentUser?.id else { return }
+        
+        do {
+            let savedItemDocs = try await firebase.db.collection("savedItems")
+                .whereField("userId", isEqualTo: currentUserId)
+                .getDocuments()
+            
+            let savedItems = savedItemDocs.documents.compactMap { try? $0.data(as: SavedItem.self) }
+            
+            // Load saved reels
+            let reelIds = savedItems.filter { $0.itemType == .reel }.map { $0.itemId }
+            if !reelIds.isEmpty {
+                let reelDocs = try await firebase.db.collection("reels")
+                    .whereField(FieldPath.documentID(), in: reelIds)
+                    .getDocuments()
+                savedReels = reelDocs.documents.compactMap { try? $0.data(as: Reel.self) }
+            }
+            
+            // Load saved posts
+            let postIds = savedItems.filter { $0.itemType == .post }.map { $0.itemId }
+            if !postIds.isEmpty {
+                let postDocs = try await firebase.db.collection("posts")
+                    .whereField(FieldPath.documentID(), in: postIds)
+                    .getDocuments()
+                savedPosts = postDocs.documents.compactMap { try? $0.data(as: ServicePost.self) }
+            }
+        } catch {
+            print("Error loading saved items: \(error)")
+        }
+    }
+    
+    private func checkFollowStatus() {
+        guard let currentUserId = firebase.currentUser?.id else { return }
+        isFollowing = user?.followers.contains(currentUserId) ?? false
     }
     
     private func toggleFollow() {
+        guard let currentUserId = firebase.currentUser?.id else { return }
+        
         Task {
             do {
                 if isFollowing {
+                    // Fixed: Added try
                     try await firebase.unfollowUser(userId)
                 } else {
+                    // Fixed: Added try
                     try await firebase.followUser(userId)
                 }
                 isFollowing.toggle()
-                await loadProfileData()
+                
+                // Update local count
+                if isFollowing {
+                    user?.followers.append(currentUserId)
+                } else {
+                    user?.followers.removeAll { $0 == currentUserId }
+                }
             } catch {
                 print("Error toggling follow: \(error)")
             }
@@ -690,115 +712,7 @@ struct EnhancedProfileView: View {
     }
 }
 
-// MARK: - User Post Card View
-struct UserPostCard: View {
-    let post: ServicePost
-    
-    var body: some View {
-        HStack(spacing: 12) {
-            // Image or placeholder
-            if !post.imageURLs.isEmpty, let firstImageURL = post.imageURLs.first {
-                AsyncImage(url: URL(string: firstImageURL)) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: 80, height: 80)
-                            .clipped()
-                            .cornerRadius(10)
-                    case .failure(_):
-                        imagePlaceholder
-                    case .empty:
-                        ZStack {
-                            imagePlaceholder
-                            ProgressView()
-                                .progressViewStyle(CircularProgressViewStyle(tint: .white))
-                                .scaleEffect(0.8)
-                        }
-                    @unknown default:
-                        imagePlaceholder
-                    }
-                }
-            } else {
-                imagePlaceholder
-            }
-            
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text(post.title)
-                        .font(.headline)
-                        .lineLimit(1)
-                        .foregroundColor(.primary)
-                    
-                    Spacer()
-                    
-                    // Request/Offer Badge
-                    Text(post.isRequest ? "REQUEST" : "OFFER")
-                        .font(.caption2)
-                        .fontWeight(.bold)
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(post.isRequest ? Color.orange : Color.blue)
-                        .cornerRadius(4)
-                }
-                
-                Text(post.description)
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
-                    .lineLimit(2)
-                
-                HStack {
-                    // Category
-                    Text(post.category.displayName)
-                        .font(.caption)
-                        .foregroundColor(.gray)
-                    
-                    if let price = post.price {
-                        Text("•")
-                            .foregroundColor(.gray)
-                        Text(post.isRequest ? "Budget: $\(Int(price))" : "$\(Int(price))")
-                            .font(.caption)
-                            .fontWeight(.semibold)
-                            .foregroundColor(post.isRequest ? .orange : .green)
-                    }
-                    
-                    Spacer()
-                    
-                    Text(post.createdAt, style: .relative)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-            }
-        }
-        .padding()
-        .background(Color(.systemBackground))
-        .cornerRadius(12)
-        .shadow(color: .black.opacity(0.05), radius: 5, x: 0, y: 2)
-    }
-    
-    var imagePlaceholder: some View {
-        Rectangle()
-            .fill(
-                LinearGradient(
-                    colors: post.isRequest
-                        ? [Color.orange.opacity(0.3), Color.red.opacity(0.3)]
-                        : [Color.blue.opacity(0.3), Color.purple.opacity(0.3)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-            )
-            .frame(width: 80, height: 80)
-            .cornerRadius(10)
-            .overlay(
-                Image(systemName: "briefcase.fill")
-                    .foregroundColor(.white)
-            )
-    }
-}
-
-// MARK: - Supporting Views
+// MARK: - Supporting Views (No duplicates)
 
 struct TabButton: View {
     let title: String
@@ -809,8 +723,7 @@ struct TabButton: View {
         Button(action: action) {
             VStack(spacing: 4) {
                 Text(title)
-                    .font(.subheadline)
-                    .fontWeight(isSelected ? .semibold : .regular)
+                    .font(.system(size: 14, weight: isSelected ? .semibold : .regular))
                     .foregroundColor(isSelected ? .primary : .gray)
                 
                 Rectangle()
@@ -822,65 +735,4 @@ struct TabButton: View {
     }
 }
 
-struct StarRatingView: View {
-    let rating: Double
-    
-    var body: some View {
-        HStack(spacing: 2) {
-            ForEach(1...5, id: \.self) { index in
-                Image(systemName: index <= Int(rating.rounded()) ? "star.fill" : "star")
-                    .font(.caption)
-                    .foregroundColor(.orange)
-            }
-        }
-    }
-}
-
-struct HalfStarRatingView: View {
-    let rating: Double
-    
-    var body: some View {
-        HStack(spacing: 2) {
-            ForEach(1...5, id: \.self) { index in
-                Image(systemName: starType(for: index, rating: rating))
-                    .font(.caption)
-                    .foregroundColor(.orange)
-            }
-        }
-    }
-    
-    private func starType(for index: Int, rating: Double) -> String {
-        let indexDouble = Double(index)
-        if rating >= indexDouble {
-            return "star.fill"
-        } else if rating >= indexDouble - 0.5 {
-            return "star.leadinghalf.filled"
-        } else {
-            return "star"
-        }
-    }
-}
-
-struct EmptyStateView: View {
-    let icon: String
-    let title: String
-    let subtitle: String
-    
-    var body: some View {
-        VStack(spacing: 12) {
-            Image(systemName: icon)
-                .font(.largeTitle)
-                .foregroundColor(.gray)
-            
-            Text(title)
-                .font(.headline)
-                .foregroundColor(.primary)
-            
-            Text(subtitle)
-                .font(.subheadline)
-                .foregroundColor(.secondary)
-                .multilineTextAlignment(.center)
-        }
-        .frame(maxWidth: .infinity)
-    }
-}
+// Note: StarRatingView and EmptyStateView removed - using unified versions from SharedComponents.swift

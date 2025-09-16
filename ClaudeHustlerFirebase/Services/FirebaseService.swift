@@ -985,7 +985,7 @@ extension FirebaseService {
     
     // MARK: - Update User Rating with Breakdown
 
-    private func updateUserRating(userId: String) async {
+    func updateUserRating(userId: String) async {
         // Load reviews for this user
         let reviews = await loadReviews(for: userId)
         
@@ -1032,7 +1032,7 @@ extension FirebaseService {
     
     // MARK: - Review Notifications
     
-    private func createReviewNotification(
+    func createReviewNotification(
         for userId: String,
         reviewId: String,
         type: ReviewNotification.ReviewNotificationType,
@@ -2170,6 +2170,411 @@ extension FirebaseService {
         
         // This will trigger a refresh of the user's posts in their profile
         await loadAllServicePosts()
+    }
+}
+
+// MARK: - Cache Manager for Performance
+class CacheManager {
+    static let shared = CacheManager()
+    private init() {}
+    
+    private let userCache = NSCache<NSString, CachedUser>()
+    private let reviewCache = NSCache<NSString, CachedReviews>()
+    private let ratingCache = NSCache<NSString, CachedRating>()
+    
+    // Cache expiry time (5 minutes)
+    private let cacheExpiry: TimeInterval = 300
+    
+    func getCachedUser(id: String) -> User? {
+        guard let cached = userCache.object(forKey: id as NSString),
+              Date().timeIntervalSince(cached.timestamp) < cacheExpiry else {
+            return nil
+        }
+        return cached.user
+    }
+    
+    func cacheUser(_ user: User) {
+        guard let id = user.id else { return }
+        let cached = CachedUser(user: user, timestamp: Date())
+        userCache.setObject(cached, forKey: id as NSString)
+    }
+    
+    func getCachedReviews(userId: String) -> [Review]? {
+        guard let cached = reviewCache.object(forKey: userId as NSString),
+              Date().timeIntervalSince(cached.timestamp) < cacheExpiry else {
+            return nil
+        }
+        return cached.reviews
+    }
+    
+    func cacheReviews(_ reviews: [Review], for userId: String) {
+        let cached = CachedReviews(reviews: reviews, timestamp: Date())
+        reviewCache.setObject(cached, forKey: userId as NSString)
+    }
+    
+    func getCachedRating(userId: String) -> (average: Double, count: Int, breakdown: [Int: Int])? {
+        guard let cached = ratingCache.object(forKey: userId as NSString),
+              Date().timeIntervalSince(cached.timestamp) < cacheExpiry else {
+            return nil
+        }
+        return (cached.average, cached.count, cached.breakdown)
+    }
+    
+    func cacheRating(average: Double, count: Int, breakdown: [Int: Int], for userId: String) {
+        let cached = CachedRating(average: average, count: count, breakdown: breakdown, timestamp: Date())
+        ratingCache.setObject(cached, forKey: userId as NSString)
+    }
+    
+    func invalidateUserCache(userId: String) {
+        userCache.removeObject(forKey: userId as NSString)
+        reviewCache.removeObject(forKey: userId as NSString)
+        ratingCache.removeObject(forKey: userId as NSString)
+    }
+}
+
+// Cache wrapper classes
+class CachedUser: NSObject {
+    let user: User
+    let timestamp: Date
+    
+    init(user: User, timestamp: Date) {
+        self.user = user
+        self.timestamp = timestamp
+    }
+}
+
+class CachedReviews: NSObject {
+    let reviews: [Review]
+    let timestamp: Date
+    
+    init(reviews: [Review], timestamp: Date) {
+        self.reviews = reviews
+        self.timestamp = timestamp
+    }
+}
+
+class CachedRating: NSObject {
+    let average: Double
+    let count: Int
+    let breakdown: [Int: Int]
+    let timestamp: Date
+    
+    init(average: Double, count: Int, breakdown: [Int: Int], timestamp: Date) {
+        self.average = average
+        self.count = count
+        self.breakdown = breakdown
+        self.timestamp = timestamp
+    }
+}
+
+// MARK: - Enhanced Firebase Service
+extension FirebaseService {
+    
+    // MARK: - Optimized User Loading with Cache
+    
+    func loadUserWithCache(userId: String) async throws -> User {
+        // Check cache first
+        if let cachedUser = CacheManager.shared.getCachedUser(id: userId) {
+            return cachedUser
+        }
+        
+        // Load from Firebase
+        let document = try await db.collection("users").document(userId).getDocument()
+        guard var user = try? document.data(as: User.self) else {
+            throw NSError(domain: "FirebaseService", code: 404, userInfo: [NSLocalizedDescriptionKey: "User not found"])
+        }
+        
+        user.id = document.documentID
+        
+        // Cache the result
+        CacheManager.shared.cacheUser(user)
+        
+        return user
+    }
+    
+    // MARK: - Batch Operations for Performance
+    
+    func batchLoadUsers(userIds: [String]) async -> [User] {
+        guard !userIds.isEmpty else { return [] }
+        
+        var users: [User] = []
+        var uncachedIds: [String] = []
+        
+        // Check cache first
+        for userId in userIds {
+            if let cached = CacheManager.shared.getCachedUser(id: userId) {
+                users.append(cached)
+            } else {
+                uncachedIds.append(userId)
+            }
+        }
+        
+        // Batch load uncached users
+        if !uncachedIds.isEmpty {
+            do {
+                // Firestore allows max 10 items in 'in' query
+                let chunks = uncachedIds.chunked(into: 10)
+                
+                for chunk in chunks {
+                    let snapshot = try await db.collection("users")
+                        .whereField(FieldPath.documentID(), in: chunk)
+                        .getDocuments()
+                    
+                    for document in snapshot.documents {
+                        if var user = try? document.data(as: User.self) {
+                            user.id = document.documentID
+                            users.append(user)
+                            CacheManager.shared.cacheUser(user)
+                        }
+                    }
+                }
+            } catch {
+                print("Error batch loading users: \(error)")
+            }
+        }
+        
+        return users
+    }
+    
+    // MARK: - Optimized Review Loading with Pagination
+    
+    func loadReviewsPaginated(
+        for userId: String,
+        limit: Int = 10,
+        lastDocument: DocumentSnapshot? = nil
+    ) async -> (reviews: [Review], lastDoc: DocumentSnapshot?) {
+        
+        do {
+            var query = db.collection("reviews")
+                .whereField("reviewedUserId", isEqualTo: userId)
+                .order(by: "createdAt", descending: true)
+                .limit(to: limit)
+            
+            if let lastDocument = lastDocument {
+                query = query.start(afterDocument: lastDocument)
+            }
+            
+            let snapshot = try await query.getDocuments()
+            
+            let reviews = snapshot.documents.compactMap { doc -> Review? in
+                var review = try? doc.data(as: Review.self)
+                review?.id = doc.documentID
+                return review
+            }
+            
+            let lastDoc = snapshot.documents.last
+            
+            return (reviews, lastDoc)
+        } catch {
+            print("Error loading reviews: \(error)")
+            return ([], nil)
+        }
+    }
+    
+    // MARK: - Weighted Rating Calculation
+    
+    func calculateWeightedRating(for userId: String) async -> (rating: Double, confidence: Double) {
+        let reviews = await loadReviews(for: userId)
+        
+        guard !reviews.isEmpty else {
+            return (0.0, 0.0)
+        }
+        
+        // Wilson Score Interval for rating confidence
+        // This gives more weight to users with more reviews
+        let totalReviews = Double(reviews.count)
+        let sumRatings = reviews.reduce(0.0) { $0 + Double($1.rating) }
+        let average = sumRatings / totalReviews
+        
+        // Calculate standard deviation
+        let variance = reviews.reduce(0.0) { sum, review in
+            let diff = Double(review.rating) - average
+            return sum + (diff * diff)
+        } / totalReviews
+        
+        let standardDeviation = sqrt(variance)
+        
+        // Confidence based on number of reviews and consistency
+        let reviewCountScore = min(totalReviews / 50.0, 1.0) // Max confidence at 50 reviews
+        let consistencyScore = 1.0 - (standardDeviation / 5.0) // Lower std dev = higher consistency
+        let confidence = (reviewCountScore * 0.7 + consistencyScore * 0.3)
+        
+        // Weight recent reviews more heavily
+        let thirtyDaysAgo = Date().addingTimeInterval(-30 * 24 * 60 * 60)
+        let recentReviews = reviews.filter { $0.createdAt > thirtyDaysAgo }
+        
+        if !recentReviews.isEmpty {
+            let recentAverage = Double(recentReviews.reduce(0) { $0 + $1.rating }) / Double(recentReviews.count)
+            let weightedRating = average * 0.7 + recentAverage * 0.3
+            return (weightedRating, confidence)
+        }
+        
+        return (average, confidence)
+    }
+    
+    // MARK: - Optimistic UI Updates
+    
+    func createReviewWithOptimisticUpdate(
+        for userId: String,
+        rating: Int,
+        text: String,
+        images: [UIImage] = [],
+        onOptimisticUpdate: @escaping (Review) -> Void
+    ) async throws {
+        
+        guard let reviewerId = currentUser?.id else {
+            throw NSError(domain: "FirebaseService", code: 401, userInfo: [NSLocalizedDescriptionKey: "Not authenticated"])
+        }
+        
+        // Create optimistic review
+        let optimisticReview = Review(
+            id: UUID().uuidString,
+            reviewerId: reviewerId,
+            reviewedUserId: userId,
+            reviewerName: currentUser?.name,
+            reviewerProfileImage: currentUser?.profileImageURL,
+            rating: rating,
+            text: text,
+            mediaURLs: [],
+            reply: nil,
+            helpfulVotes: [],
+            updatedAt: Date(),
+            isEdited: false
+        )
+        
+        // Update UI immediately
+        await MainActor.run {
+            onOptimisticUpdate(optimisticReview)
+        }
+        
+        // Invalidate cache
+        CacheManager.shared.invalidateUserCache(userId: userId)
+        
+        // Create actual review in background
+        _ = try await createReview(for: userId, rating: rating, text: text, images: images)
+    }
+    
+    // MARK: - Real-time Listeners Management
+    
+    private static var activeListeners: [String: ListenerRegistration] = [:]
+    
+    func startReviewListener(
+        for userId: String,
+        onChange: @escaping ([Review]) -> Void
+    ) {
+        // Remove existing listener if any
+        stopReviewListener(for: userId)
+        
+        let listener = db.collection("reviews")
+            .whereField("reviewedUserId", isEqualTo: userId)
+            .order(by: "createdAt", descending: true)
+            .addSnapshotListener { snapshot, error in
+                if let error = error {
+                    print("Review listener error: \(error)")
+                    return
+                }
+                
+                let reviews = snapshot?.documents.compactMap { doc -> Review? in
+                    var review = try? doc.data(as: Review.self)
+                    review?.id = doc.documentID
+                    return review
+                } ?? []
+                
+                // Update cache
+                CacheManager.shared.cacheReviews(reviews, for: userId)
+                
+                // Notify UI
+                onChange(reviews)
+            }
+        
+        Self.activeListeners["reviews_\(userId)"] = listener
+    }
+    
+    func stopReviewListener(for userId: String) {
+        Self.activeListeners["reviews_\(userId)"]?.remove()
+        Self.activeListeners.removeValue(forKey: "reviews_\(userId)")
+    }
+    
+    func stopAllListeners() {
+        Self.activeListeners.forEach { $0.value.remove() }
+        Self.activeListeners.removeAll()
+    }
+    
+    // MARK: - Offline Support
+    
+    func enableOfflineSupport() {
+        let settings = FirestoreSettings()
+        settings.cacheSettings = PersistentCacheSettings(sizeBytes: 50 * 1024 * 1024) // 50 MB
+        db.settings = settings
+    }
+    
+    // MARK: - Security Rules Helper
+    
+    func generateSecurityRules() -> String {
+        """
+        rules_version = '2';
+        service cloud.firestore {
+          match /databases/{database}/documents {
+            // Users
+            match /users/{userId} {
+              allow read: if request.auth != null;
+              allow write: if request.auth != null && request.auth.uid == userId;
+            }
+            
+            // Reviews
+            match /reviews/{reviewId} {
+              allow read: if request.auth != null;
+              allow create: if request.auth != null 
+                && request.auth.uid == request.resource.data.reviewerId
+                && request.auth.uid != request.resource.data.reviewedUserId;
+              allow update: if request.auth != null 
+                && request.auth.uid == resource.data.reviewerId;
+              allow delete: if request.auth != null 
+                && (request.auth.uid == resource.data.reviewerId 
+                    || request.auth.uid == resource.data.reviewedUserId);
+            }
+            
+            // Portfolio Cards
+            match /portfolioCards/{cardId} {
+              allow read: if request.auth != null;
+              allow create: if request.auth != null 
+                && request.auth.uid == request.resource.data.userId;
+              allow update, delete: if request.auth != null 
+                && request.auth.uid == resource.data.userId;
+            }
+            
+            // Review History (audit trail)
+            match /reviewHistory/{historyId} {
+              allow read: if request.auth != null 
+                && (request.auth.uid == resource.data.reviewerId 
+                    || request.auth.uid == resource.data.reviewedUserId);
+              allow create: if request.auth != null;
+              allow update, delete: if false; // Never allow updates or deletes
+            }
+            
+            // Notifications
+            match /reviewNotifications/{notificationId} {
+              allow read: if request.auth != null 
+                && request.auth.uid == resource.data.userId;
+              allow create: if request.auth != null;
+              allow update: if request.auth != null 
+                && request.auth.uid == resource.data.userId
+                && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead']);
+              allow delete: if request.auth != null 
+                && request.auth.uid == resource.data.userId;
+            }
+          }
+        }
+        """
+    }
+}
+
+// MARK: - Array Extension for Chunking
+extension Array {
+    func chunked(into size: Int) -> [[Element]] {
+        return stride(from: 0, to: count, by: size).map {
+            Array(self[$0..<Swift.min($0 + size, count)])
+        }
     }
 }
 

@@ -1,141 +1,207 @@
 // PortfolioGalleryView.swift
+// Enhanced Portfolio Gallery with proper navigation and image viewer
 // Path: ClaudeHustlerFirebase/Views/Profile/PortfolioGalleryView.swift
 
 import SwiftUI
-import PhotosUI
 import FirebaseFirestore
+import FirebaseStorage
 
-// MARK: - Identifiable Wrapper for String
-// PortfolioGalleryView.swift
-// Path: ClaudeHustlerFirebase/Views/Profile/PortfolioGalleryView.swift
-
-import SwiftUI
-import PhotosUI
-import FirebaseFirestore
-
-// MARK: - Identifiable Wrapper for String
-struct IdentifiableString: Identifiable {
-    let id = UUID()
-    let value: String
-}
-
+// MARK: - Main Portfolio Gallery View
 struct PortfolioGalleryView: View {
     let card: PortfolioCard
     let isOwner: Bool
-    @StateObject private var firebase = FirebaseService.shared
+    
     @Environment(\.dismiss) var dismiss
-    @State private var selectedImageIndex = 0
-    @State private var showingImagePicker = false
-    @State private var showingDeleteConfirmation = false
-    @State private var showingEditSheet = false
-    @State private var isAddingImages = false
-    @State private var newImages: [UIImage] = []
-    @State private var imageToDelete: String?
-    @State private var mediaURLs: [String] = []
+    @StateObject private var firebase = FirebaseService.shared
+    
+    // State Management
+    @State private var selectedImageIndex: Int = 0
     @State private var selectedImageURL: IdentifiableString?
+    @State private var showingDeleteConfirmation = false
+    @State private var showingEditForm = false
+    @State private var imageToDelete: String?
+    @State private var isDeleting = false
+    @State private var deletionError: String?
+    @State private var showingError = false
+    @State private var dragOffset: CGSize = .zero
+    @State private var currentScale: CGFloat = 1.0
+    @State private var showingShareSheet = false
+    
+    // Computed Properties
+    private var allImages: [String] {
+        var images: [String] = []
+        if let cover = card.coverImageURL {
+            images.append(cover)
+        }
+        images.append(contentsOf: card.mediaURLs)
+        return images
+    }
+    
+    private var imageCount: Int {
+        allImages.count
+    }
     
     var body: some View {
         NavigationView {
             ZStack {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 20) {
-                        headerSection
-                        imageGridSection
-                    }
-                    .padding(.vertical)
-                }
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    toolbarContent
-                }
+                Color.black.ignoresSafeArea()
                 
-                // Floating Add Button
-                if isOwner {
-                    VStack {
-                        Spacer()
-                        HStack {
-                            Spacer()
-                            Button(action: { showingImagePicker = true }) {
-                                Image(systemName: "plus")
-                                    .font(.title2)
-                                    .fontWeight(.semibold)
-                                    .foregroundColor(.white)
-                                    .frame(width: 56, height: 56)
-                                    .background(Color.blue)
-                                    .clipShape(Circle())
-                                    .shadow(radius: 4)
-                            }
-                            .padding(.trailing, 20)
-                            .padding(.bottom, 20)
+                if !allImages.isEmpty {
+                    TabView(selection: $selectedImageIndex) {
+                        ForEach(Array(allImages.enumerated()), id: \.offset) { index, imageURL in
+                            ImageViewerPage(
+                                imageURL: imageURL,
+                                onDoubleTap: { handleDoubleTap() },
+                                scale: $currentScale,
+                                offset: $dragOffset
+                            )
+                            .tag(index)
                         }
                     }
+                    .tabViewStyle(PageTabViewStyle(indexDisplayMode: .never))
+                    .ignoresSafeArea()
+                    
+                    // Overlay Controls
+                    VStack {
+                        // Top Bar
+                        topBarOverlay
+                        
+                        Spacer()
+                        
+                        // Bottom Controls
+                        bottomControlsOverlay
+                    }
+                } else {
+                    emptyStateView
                 }
             }
-        }
-        .sheet(isPresented: $showingImagePicker) {
-            ImagePicker(images: $newImages, singleImage: nil)
-        }
-        .sheet(isPresented: $showingEditSheet) {
-            EditPortfolioDetailsView(card: card)
-        }
-        .fullScreenCover(item: $selectedImageURL) { identifiableURL in
-            ImageViewerView(
-                imageURL: identifiableURL.value,
-                allImageURLs: mediaURLs,
-                currentIndex: $selectedImageIndex
-            )
-        }
-        .alert("Delete Photo?", isPresented: $showingDeleteConfirmation) {
-            Button("Cancel", role: .cancel) { }
-            Button("Delete", role: .destructive) {
-                if let urlToDelete = imageToDelete {
-                    deleteImage(url: urlToDelete)
+            .navigationBarHidden(true)
+            .statusBar(hidden: true)
+            .alert("Delete Image", isPresented: $showingDeleteConfirmation) {
+                Button("Cancel", role: .cancel) { }
+                Button("Delete", role: .destructive) {
+                    Task { await deleteSelectedImage() }
+                }
+            } message: {
+                Text("Are you sure you want to delete this image? This action cannot be undone.")
+            }
+            .alert("Error", isPresented: $showingError) {
+                Button("OK") { }
+            } message: {
+                Text(deletionError ?? "An error occurred")
+            }
+            .sheet(isPresented: $showingEditForm) {
+                EditPortfolioView(card: card)
+            }
+            .sheet(isPresented: $showingShareSheet) {
+                if let imageURL = allImages[safe: selectedImageIndex],
+                   let url = URL(string: imageURL) {
+                    UnifiedShareSheet(items: [url])
                 }
             }
-        } message: {
-            Text("This action cannot be undone.")
-        }
-        .onChange(of: newImages) { _, images in
-            if !images.isEmpty {
-                Task {
-                    await addMoreImages(images)
-                }
-            }
-        }
-        .onAppear {
-            mediaURLs = card.mediaURLs
         }
     }
     
-    // MARK: - View Components
+    // MARK: - Subviews
     
     @ViewBuilder
-    private var headerSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(card.title)
-                .font(.largeTitle)
-                .fontWeight(.bold)
-            
-            if let description = card.description, !description.isEmpty {
-                Text(description)
-                    .font(.body)
-                    .foregroundColor(.secondary)
+    private var topBarOverlay: some View {
+        HStack {
+            Button(action: { dismiss() }) {
+                Image(systemName: "xmark")
+                    .font(.title2)
+                    .foregroundColor(.white)
+                    .padding()
+                    .background(Color.black.opacity(0.5))
+                    .clipShape(Circle())
             }
             
-            Text("Created \(card.createdAt, style: .date)")
-                .font(.caption)
-                .foregroundColor(.secondary)
+            Spacer()
+            
+            VStack(alignment: .trailing) {
+                Text(card.title)
+                    .font(.headline)
+                    .foregroundColor(.white)
+                
+                if imageCount > 1 {
+                    Text("\(selectedImageIndex + 1) of \(imageCount)")
+                        .font(.caption)
+                        .foregroundColor(.white.opacity(0.8))
+                }
+            }
+            .padding(.horizontal)
+            .padding(.vertical, 8)
+            .background(Color.black.opacity(0.5))
+            .cornerRadius(10)
+            
+            Spacer()
+            
+            if isOwner {
+                Menu {
+                    Button(action: { showingEditForm = true }) {
+                        Label("Edit Portfolio", systemImage: "pencil")
+                    }
+                    
+                    Button(action: {
+                        imageToDelete = allImages[safe: selectedImageIndex]
+                        showingDeleteConfirmation = true
+                    }) {
+                        Label("Delete Image", systemImage: "trash")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.title2)
+                        .foregroundColor(.white)
+                        .padding()
+                        .background(Color.black.opacity(0.5))
+                        .clipShape(Circle())
+                }
+            }
         }
-        .padding(.horizontal)
+        .padding()
     }
     
     @ViewBuilder
-    private var imageGridSection: some View {
-        if mediaURLs.isEmpty {
-            emptyStateView
-        } else {
-            imageGrid
+    private var bottomControlsOverlay: some View {
+        VStack(spacing: 12) {
+            // Image Indicators
+            if imageCount > 1 {
+                HStack(spacing: 8) {
+                    ForEach(0..<imageCount, id: \.self) { index in
+                        Circle()
+                            .fill(selectedImageIndex == index ? Color.white : Color.white.opacity(0.5))
+                            .frame(width: 8, height: 8)
+                            .scaleEffect(selectedImageIndex == index ? 1.2 : 1.0)
+                            .animation(.easeInOut(duration: 0.2), value: selectedImageIndex)
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 10)
+                .background(Color.black.opacity(0.5))
+                .cornerRadius(20)
+            }
+            
+            // Action Buttons
+            HStack(spacing: 30) {
+                Button(action: { showingShareSheet = true }) {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.title2)
+                        .foregroundColor(.white)
+                }
+                
+                if card.description != nil && !card.description!.isEmpty {
+                    Button(action: { /* Show description */ }) {
+                        Image(systemName: "info.circle")
+                            .font(.title2)
+                            .foregroundColor(.white)
+                    }
+                }
+            }
+            .padding()
+            .background(Color.black.opacity(0.5))
+            .cornerRadius(25)
         }
+        .padding(.bottom, 30)
     }
     
     @ViewBuilder
@@ -145,263 +211,255 @@ struct PortfolioGalleryView: View {
                 .font(.system(size: 60))
                 .foregroundColor(.gray)
             
-            Text("No photos yet")
-                .font(.headline)
-                .foregroundColor(.gray)
+            Text("No Images")
+                .font(.title2)
+                .foregroundColor(.white)
             
             if isOwner {
-                Text("Tap + to add photos")
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 50)
-    }
-    
-    @ViewBuilder
-    private var imageGrid: some View {
-        LazyVGrid(columns: [
-            GridItem(.flexible(), spacing: 2),
-            GridItem(.flexible(), spacing: 2),
-            GridItem(.flexible(), spacing: 2)
-        ], spacing: 2) {
-            ForEach(Array(mediaURLs.enumerated()), id: \.offset) { index, url in
-                gridImageItem(at: index, url: url)
-            }
-        }
-        .padding(.horizontal, 2)
-    }
-    
-    @ViewBuilder
-    private func gridImageItem(at index: Int, url: String) -> some View {
-        let imageSize = UIScreen.main.bounds.width / 3 - 2
-        
-        ZStack(alignment: .topTrailing) {
-            AsyncImage(url: URL(string: url)) { phase in
-                switch phase {
-                case .success(let image):
-                    image
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: imageSize, height: imageSize)
-                        .clipped()
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            selectedImageIndex = index
-                            selectedImageURL = IdentifiableString(value: url)
-                        }
-                case .failure(_):
-                    Rectangle()
-                        .fill(Color.gray.opacity(0.2))
-                        .frame(width: imageSize, height: imageSize)
-                        .overlay(
-                            Image(systemName: "photo")
-                                .foregroundColor(.gray)
-                        )
-                case .empty:
-                    Rectangle()
-                        .fill(Color.gray.opacity(0.1))
-                        .frame(width: imageSize, height: imageSize)
-                        .overlay(ProgressView())
-                @unknown default:
-                    EmptyView()
-                }
-            }
-            
-            if isOwner {
-                Button(action: {
-                    imageToDelete = url
-                    showingDeleteConfirmation = true
-                }) {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.title3)
+                Button(action: { showingEditForm = true }) {
+                    Text("Add Images")
                         .foregroundColor(.white)
-                        .background(Color.black.opacity(0.6))
-                        .clipShape(Circle())
-                }
-                .padding(4)
-            }
-        }
-    }
-    
-    @ToolbarContentBuilder
-    private var toolbarContent: some ToolbarContent {
-        ToolbarItem(placement: .navigationBarLeading) {
-            Button("Done") { dismiss() }
-        }
-        
-        if isOwner {
-            ToolbarItem(placement: .navigationBarTrailing) {
-                Menu {
-                    Button(action: { showingEditSheet = true }) {
-                        Label("Edit Title", systemImage: "pencil")
-                    }
-                    
-                    Button(role: .destructive, action: {
-                        Task {
-                            await deletePortfolioCard()
-                        }
-                    }) {
-                        Label("Delete Portfolio", systemImage: "trash")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 10)
+                        .background(Color.blue)
+                        .cornerRadius(20)
                 }
             }
-        }
-    }
-    
-    private func addMoreImages(_ images: [UIImage]) async {
-        isAddingImages = true
-        
-        do {
-            guard let userId = firebase.currentUser?.id,
-                  let cardId = card.id else { return }
             
-            var newURLs: [String] = []
-            for (index, image) in images.enumerated() {
-                let path = "portfolio/\(userId)/\(cardId)/\(UUID().uuidString)_\(index).jpg"
-                let url = try await firebase.uploadImage(image, path: path)
-                newURLs.append(url)
-            }
-            
-            // Update the card with new images
-            mediaURLs.append(contentsOf: newURLs)
-            
-            // Update in Firestore
-            try await Firestore.firestore()
-                .collection("portfolioCards")
-                .document(cardId)
-                .updateData([
-                    "mediaURLs": mediaURLs,
-                    "updatedAt": Date()
-                ])
-            
-            newImages = []
-        } catch {
-            print("Error adding images: \(error)")
-        }
-        
-        isAddingImages = false
-    }
-    
-    private func deleteImage(url: String) {
-        guard let cardId = card.id else { return }
-        
-        mediaURLs.removeAll { $0 == url }
-        
-        Task {
-            do {
-                try await Firestore.firestore()
-                    .collection("portfolioCards")
-                    .document(cardId)
-                    .updateData([
-                        "mediaURLs": mediaURLs,
-                        "updatedAt": Date()
-                    ])
-            } catch {
-                print("Error deleting image: \(error)")
+            Button(action: { dismiss() }) {
+                Text("Close")
+                    .foregroundColor(.white.opacity(0.7))
             }
         }
     }
     
-    private func deletePortfolioCard() async {
-        guard let cardId = card.id else { return }
+    // MARK: - Functions
+    
+    private func handleDoubleTap() {
+        withAnimation(.spring()) {
+            if currentScale > 1 {
+                currentScale = 1
+                dragOffset = .zero
+            } else {
+                currentScale = 2
+            }
+        }
+    }
+    
+    private func deleteSelectedImage() async {
+        guard let imageURL = imageToDelete,
+              let cardId = card.id else { return }
+        
+        isDeleting = true
         
         do {
-            try await Firestore.firestore()
-                .collection("portfolioCards")
-                .document(cardId)
-                .delete()
+            // Remove from array
+            var updatedMediaURLs = card.mediaURLs.filter { $0 != imageURL }
+            var updateData: [String: Any] = ["mediaURLs": updatedMediaURLs]
             
-            dismiss()
+            // If deleting cover image, update that too
+            if card.coverImageURL == imageURL {
+                updateData["coverImageURL"] = FieldValue.delete()
+            }
+            
+            // Update Firestore
+            try await firebase.db.collection("portfolioCards")
+                .document(cardId)
+                .updateData(updateData)
+            
+            // Delete from Storage
+            if let url = URL(string: imageURL),
+               let pathComponents = url.pathComponents.last {
+                let storageRef = Storage.storage().reference().child("portfolio/\(firebase.currentUser?.id ?? "")/\(pathComponents)")
+                try await storageRef.delete()
+            }
+            
+            // Update local state
+            if selectedImageIndex > 0 {
+                selectedImageIndex -= 1
+            }
+            
+            isDeleting = false
+            
+            // Dismiss if no more images
+            if updatedMediaURLs.isEmpty && card.coverImageURL == imageURL {
+                dismiss()
+            }
         } catch {
-            print("Error deleting portfolio card: \(error)")
+            deletionError = error.localizedDescription
+            showingError = true
+            isDeleting = false
         }
     }
 }
 
-// Rest of the file remains the same (ImageViewerView and EditPortfolioDetailsView)
-// ... [Keep the rest of the code as is]
-// MARK: - Image Viewer for full screen viewing
-struct ImageViewerView: View {
+// MARK: - Image Viewer Page Component
+struct ImageViewerPage: View {
     let imageURL: String
-    let allImageURLs: [String]
-    @Binding var currentIndex: Int
-    @Environment(\.dismiss) var dismiss
+    let onDoubleTap: () -> Void
+    @Binding var scale: CGFloat
+    @Binding var offset: CGSize
+    
+    @State private var image: UIImage?
+    @State private var isLoading = true
+    @State private var loadError = false
     
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-            
-            TabView(selection: $currentIndex) {
-                ForEach(Array(allImageURLs.enumerated()), id: \.offset) { index, url in
-                    AsyncImage(url: URL(string: url)) { image in
-                        image
-                            .resizable()
-                            .scaledToFit()
-                    } placeholder: {
-                        ProgressView()
-                            .progressViewStyle(CircularProgressViewStyle(tint: .white))
+        GeometryReader { geometry in
+            ZStack {
+                if let image = image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .scaleEffect(scale)
+                        .offset(offset)
+                        .gesture(
+                            MagnificationGesture()
+                                .onChanged { value in
+                                    scale = value
+                                }
+                                .onEnded { _ in
+                                    withAnimation {
+                                        if scale < 1 {
+                                            scale = 1
+                                            offset = .zero
+                                        } else if scale > 3 {
+                                            scale = 3
+                                        }
+                                    }
+                                }
+                        )
+                        .simultaneousGesture(
+                            scale > 1 ? DragGesture()
+                                .onChanged { value in
+                                    offset = CGSize(
+                                        width: value.translation.width,
+                                        height: value.translation.height
+                                    )
+                                }
+                                .onEnded { _ in
+                                    withAnimation {
+                                        // Limit drag bounds
+                                        let maxOffset = geometry.size.width * (scale - 1) / 2
+                                        offset.width = min(max(offset.width, -maxOffset), maxOffset)
+                                        offset.height = min(max(offset.height, -maxOffset), maxOffset)
+                                    }
+                                } : nil
+                        )
+                        .onTapGesture(count: 2) {
+                            onDoubleTap()
+                        }
+                } else if isLoading {
+                    ProgressView()
+                        .progressViewStyle(CircularProgressViewStyle(tint: .white))
+                        .scaleEffect(1.5)
+                } else if loadError {
+                    VStack(spacing: 20) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .font(.system(size: 50))
+                            .foregroundColor(.gray)
+                        Text("Failed to load image")
+                            .foregroundColor(.gray)
                     }
-                    .tag(index)
                 }
             }
-            .tabViewStyle(PageTabViewStyle())
-            
-            VStack {
-                HStack {
-                    Button(action: { dismiss() }) {
-                        Image(systemName: "xmark")
-                            .font(.title2)
-                            .foregroundColor(.white)
-                            .padding()
-                            .background(Color.black.opacity(0.5))
-                            .clipShape(Circle())
-                    }
-                    
-                    Spacer()
-                    
-                    Text("\(currentIndex + 1) / \(allImageURLs.count)")
-                        .foregroundColor(.white)
-                        .padding()
-                        .background(Color.black.opacity(0.5))
-                        .cornerRadius(20)
-                    
-                    Spacer()
-                    
-                    // Placeholder for share button
-                    Color.clear.frame(width: 44, height: 44)
-                }
-                .padding()
-                
-                Spacer()
-            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .onAppear {
+            loadImage()
+        }
+    }
+    
+    private func loadImage() {
+        guard let url = URL(string: imageURL) else {
+            loadError = true
+            isLoading = false
+            return
+        }
+        
+        URLSession.shared.dataTask(with: url) { data, _, error in
+            DispatchQueue.main.async {
+                if let data = data, let uiImage = UIImage(data: data) {
+                    self.image = uiImage
+                } else {
+                    self.loadError = true
+                }
+                self.isLoading = false
+            }
+        }.resume()
     }
 }
 
-// MARK: - Edit Portfolio Details View
-// MARK: - Edit Portfolio Details View
-struct EditPortfolioDetailsView: View {
+// Note: Helper structures moved to SharedComponents.swift
+// Using UnifiedShareSheet, IdentifiableString, and Array safe subscript from SharedComponents
+
+// MARK: - Edit Portfolio View
+struct EditPortfolioView: View {
     let card: PortfolioCard
     @Environment(\.dismiss) var dismiss
-    @State private var title: String = ""
+    @StateObject private var firebase = FirebaseService.shared
+    
+    @State private var title: String
+    @State private var description: String
+    @State private var newImages: [UIImage] = []
+    @State private var showingImagePicker = false
+    @State private var isUpdating = false
     
     init(card: PortfolioCard) {
         self.card = card
         _title = State(initialValue: card.title)
+        _description = State(initialValue: card.description ?? "")
     }
     
     var body: some View {
         NavigationView {
             Form {
                 Section("Portfolio Title") {
-                    TextField("Enter title", text: $title)
+                    TextField("Title", text: $title)
+                }
+                
+                Section("Description") {
+                    TextEditor(text: $description)
+                        .frame(minHeight: 100)
+                }
+                
+                Section("Add Images") {
+                    Button(action: { showingImagePicker = true }) {
+                        HStack {
+                            Image(systemName: "photo.on.rectangle.angled")
+                            Text("Select Images")
+                        }
+                    }
+                    
+                    if !newImages.isEmpty {
+                        ScrollView(.horizontal) {
+                            HStack {
+                                ForEach(Array(newImages.enumerated()), id: \.offset) { index, image in
+                                    Image(uiImage: image)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 80, height: 80)
+                                        .clipped()
+                                        .cornerRadius(8)
+                                        .overlay(
+                                            Button(action: {
+                                                newImages.remove(at: index)
+                                            }) {
+                                                Image(systemName: "xmark.circle.fill")
+                                                    .foregroundColor(.white)
+                                                    .background(Color.black.opacity(0.6))
+                                                    .clipShape(Circle())
+                                            }
+                                            .padding(4),
+                                            alignment: .topTrailing
+                                        )
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            .navigationTitle("Edit Title")
+            .navigationTitle("Edit Portfolio")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
@@ -410,29 +468,56 @@ struct EditPortfolioDetailsView: View {
                 
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Save") {
-                        Task {
-                            await updateDetails()
-                        }
+                        Task { await updatePortfolio() }
                     }
+                    .disabled(title.isEmpty || isUpdating)
                 }
+            }
+            .disabled(isUpdating)
+            .sheet(isPresented: $showingImagePicker) {
+                UnifiedImagePicker(images: $newImages, singleImage: .constant(nil))
             }
         }
     }
     
-    private func updateDetails() async {
+    private func updatePortfolio() async {
         guard let cardId = card.id else { return }
+        isUpdating = true
         
         do {
-            try await Firestore.firestore()
-                .collection("portfolioCards")
+            var updateData: [String: Any] = [
+                "title": title,
+                "description": description,
+                "updatedAt": Date()
+            ]
+            
+            // Upload new images if any
+            if !newImages.isEmpty {
+                var newImageURLs: [String] = []
+                for (index, image) in newImages.enumerated() {
+                    let path = "portfolio/\(firebase.currentUser?.id ?? "")/\(UUID().uuidString)_\(index).jpg"
+                    let url = try await firebase.uploadImage(image, path: path)
+                    newImageURLs.append(url)
+                }
+                
+                // Append to existing media URLs
+                var allMediaURLs = card.mediaURLs
+                allMediaURLs.append(contentsOf: newImageURLs)
+                updateData["mediaURLs"] = allMediaURLs
+            }
+            
+            try await firebase.db.collection("portfolioCards")
                 .document(cardId)
-                .updateData([
-                    "title": title,
-                    "updatedAt": Date()
-                ])
+                .updateData(updateData)
+            
             dismiss()
         } catch {
-            print("Error updating details: \(error)")
+            print("Error updating portfolio: \(error)")
+            isUpdating = false
         }
     }
 }
+
+// Note: ImagePicker moved to SharedComponents.swift as UnifiedImagePicker
+
+import PhotosUI

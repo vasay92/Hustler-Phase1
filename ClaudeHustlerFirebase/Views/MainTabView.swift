@@ -404,7 +404,7 @@ struct CreateServicePostView: View {
             }
         }
         .sheet(isPresented: $showingImagePicker) {
-            ImagePicker(images: $selectedImages)
+            UnifiedImagePicker(images: $selectedImages)
         }
         .alert("Error", isPresented: $showingError) {
             Button("OK") { }
@@ -559,7 +559,7 @@ struct CameraView: View {
             .navigationBarHidden(true)
         }
         .sheet(isPresented: $showingImagePicker) {
-            ImagePicker(images: .constant([]), singleImage: $capturedImage)
+            UnifiedImagePicker(images: .constant([]), singleImage: $capturedImage)
         }
     }
     
@@ -594,54 +594,3 @@ struct CameraView: View {
 // MARK: - Image Picker
 import PhotosUI
 
-struct ImagePicker: UIViewControllerRepresentable {
-    @Binding var images: [UIImage]
-    var singleImage: Binding<UIImage?>?
-    @Environment(\.dismiss) var dismiss
-    
-    func makeUIViewController(context: Context) -> PHPickerViewController {
-        var config = PHPickerConfiguration()
-        config.filter = .images
-        config.selectionLimit = singleImage != nil ? 1 : 10 // Allow up to 10 images for multi-select
-        
-        let picker = PHPickerViewController(configuration: config)
-        picker.delegate = context.coordinator
-        return picker
-    }
-    
-    func updateUIViewController(_ uiViewController: PHPickerViewController, context: Context) {}
-    
-    func makeCoordinator() -> Coordinator {
-        Coordinator(self)
-    }
-    
-    class Coordinator: NSObject, PHPickerViewControllerDelegate {
-        let parent: ImagePicker
-        
-        init(_ parent: ImagePicker) {
-            self.parent = parent
-        }
-        
-        func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
-            parent.dismiss()
-            
-            guard !results.isEmpty else { return }
-            
-            for result in results {
-                if result.itemProvider.canLoadObject(ofClass: UIImage.self) {
-                    result.itemProvider.loadObject(ofClass: UIImage.self) { [weak self] image, error in
-                        if let image = image as? UIImage {
-                            DispatchQueue.main.async {
-                                if let singleImage = self?.parent.singleImage {
-                                    singleImage.wrappedValue = image
-                                } else {
-                                    self?.parent.images.append(image)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}

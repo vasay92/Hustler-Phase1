@@ -1,8 +1,10 @@
 // PostDetailView.swift
+// Updated with unified components - no duplicate declarations
 // Path: ClaudeHustlerFirebase/Views/Post/PostDetailView.swift
 
 import SwiftUI
 import Firebase
+import FirebaseFirestore
 
 struct PostDetailView: View {
     let post: ServicePost
@@ -17,6 +19,12 @@ struct PostDetailView: View {
     @State private var showingEditView = false
     @State private var showingDeleteConfirmation = false
     @State private var isDeleting = false
+    
+    private let yearFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy"
+        return formatter
+    }()
     
     var body: some View {
         NavigationView {
@@ -87,7 +95,7 @@ struct PostDetailView: View {
             await checkSaveStatus()
         }
         .sheet(isPresented: $showingShareSheet) {
-            ShareSheet(items: [post.title, post.description])
+            UnifiedShareSheet(items: [post.title, post.description])
         }
         .fullScreenCover(isPresented: $showingMessageView) {
             ChatView(
@@ -178,45 +186,17 @@ struct PostDetailView: View {
                                 .cornerRadius(8)
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 8)
-                                        .stroke(selectedPhotoIndex == index ? Color.blue : Color.clear, lineWidth: 2)
+                                        .stroke(selectedPhotoIndex == index ? Color.blue : Color.clear, lineWidth: 3)
                                 )
                                 .onTapGesture {
-                                    withAnimation {
-                                        selectedPhotoIndex = index
-                                    }
+                                    selectedPhotoIndex = index
                                 }
                             }
                         }
-                        .padding(.horizontal)
+                        .padding()
                     }
-                    .frame(height: 70)
-                    .padding(.vertical, 10)
                 }
             }
-        } else {
-            // Default image placeholder when no images
-            Rectangle()
-                .fill(
-                    LinearGradient(
-                        gradient: Gradient(colors: [
-                            post.isRequest ? Color.orange.opacity(0.3) : Color.blue.opacity(0.3),
-                            post.isRequest ? Color.red.opacity(0.3) : Color.purple.opacity(0.3)
-                        ]),
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
-                .frame(height: 350)
-                .overlay(
-                    VStack(spacing: 10) {
-                        Image(systemName: categoryIcon(for: post.category))
-                            .font(.system(size: 60))
-                            .foregroundColor(.white.opacity(0.8))
-                        Text(post.category.displayName)
-                            .font(.headline)
-                            .foregroundColor(.white.opacity(0.8))
-                    }
-                )
         }
     }
     
@@ -227,76 +207,61 @@ struct PostDetailView: View {
             Text(post.title)
                 .font(.title2)
                 .fontWeight(.bold)
+                .foregroundColor(.primary)
+            
+            // Category & Type Badge
+            HStack {
+                Label(post.category.displayName, systemImage: categoryIcon(for: post.category))
+                    .font(.caption)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.blue.opacity(0.1))
+                    .cornerRadius(15)
+                
+                Text(post.isRequest ? "REQUEST" : "OFFER")
+                    .font(.caption)
+                    .fontWeight(.bold)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .foregroundColor(.white)
+                    .background(post.isRequest ? Color.orange : Color.green)
+                    .cornerRadius(15)
+                
+                Spacer()
+            }
             
             // Price
             if let price = post.price {
-                Text(post.isRequest ? "Budget: $\(Int(price))" : "$\(Int(price))")
-                    .font(.title3)
-                    .fontWeight(.semibold)
-                    .foregroundColor(post.isRequest ? .orange : .green)
-            } else {
-                Text(post.isRequest ? "Budget: Flexible" : "Contact for price")
-                    .font(.title3)
-                    .fontWeight(.semibold)
-                    .foregroundColor(.gray)
-            }
-            
-            // Location
-            if let location = post.location, !location.isEmpty {
-                HStack(spacing: 4) {
-                    Image(systemName: "location.fill")
-                        .font(.caption)
-                        .foregroundColor(.gray)
-                    Text(location)
-                        .font(.subheadline)
-                        .foregroundColor(.gray)
-                }
-            }
-            
-            // Category Badge
-            HStack {
-                CategoryBadge(category: post.category)
-                
-                if post.isRequest {
-                    RequestBadge()
-                }
-                
-                Spacer()
-                
-                // Status badge
-                if post.status == .active {
-                    Text("ACTIVE")
-                        .font(.caption2)
+                HStack {
+                    Text("$")
+                        .font(.title3)
+                        .foregroundColor(.green)
+                    Text("\(Int(price))")
+                        .font(.title)
                         .fontWeight(.bold)
                         .foregroundColor(.green)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color.green.opacity(0.1))
-                        .cornerRadius(4)
                 }
             }
             
-            Divider()
-                .padding(.vertical, 8)
-            
             // Description
-            Text("Description")
-                .font(.headline)
-            
             Text(post.description)
                 .font(.body)
-                .foregroundColor(.primary.opacity(0.9))
+                .foregroundColor(.primary)
+                .padding(.top, 8)
+            
+            // Location
+            if let location = post.location {
+                Label(location, systemImage: "location")
+                    .font(.subheadline)
+                    .foregroundColor(.gray)
+                    .padding(.top, 4)
+            }
             
             // Posted Date
-            HStack {
-                Image(systemName: "clock")
-                    .font(.caption)
-                    .foregroundColor(.gray)
-                Text("Posted \(post.createdAt, style: .relative) ago")
-                    .font(.caption)
-                    .foregroundColor(.gray)
-            }
-            .padding(.top, 4)
+            Label(formatDate(post.createdAt), systemImage: "calendar")
+                .font(.caption)
+                .foregroundColor(.gray)
+                .padding(.top, 4)
         }
         .padding()
         .background(Color(.systemBackground))
@@ -304,14 +269,16 @@ struct PostDetailView: View {
     
     @ViewBuilder
     private var userInfoSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 0) {
             Text("Posted by")
-                .font(.headline)
+                .font(.caption)
+                .foregroundColor(.gray)
+                .padding(.horizontal)
+                .padding(.bottom, 8)
             
             NavigationLink(destination: EnhancedProfileView(userId: post.userId)) {
                 HStack(spacing: 12) {
-                    // Profile Photo
-                    UserProfileImage(imageURL: posterInfo?.profileImageURL, userName: posterInfo?.name ?? post.userName)
+                    UserProfileImage(imageURL: posterInfo?.profileImageURL ?? post.userProfileImage, userName: posterInfo?.name ?? post.userName)
                     
                     VStack(alignment: .leading, spacing: 4) {
                         // User Name
@@ -321,7 +288,7 @@ struct PostDetailView: View {
                         
                         // Rating
                         HStack(spacing: 4) {
-                            PostDetailStarRatingView(rating: posterInfo?.rating ?? 0.0, maxRating: 5)
+                            UnifiedStarRatingView(rating: posterInfo?.rating ?? 0.0, maxRating: 5, starSize: 12)
                             Text("(\(posterInfo?.reviewCount ?? 0))")
                                 .font(.caption)
                                 .foregroundColor(.gray)
@@ -398,78 +365,16 @@ struct PostDetailView: View {
                         .cornerRadius(12)
                 }
                 .disabled(post.userId == firebase.currentUser?.id)
-                
-                if post.isRequest && post.userId != firebase.currentUser?.id {
-                    Button(action: {
-                        // TODO: Implement make offer functionality
-                    }) {
-                        Label("Make Offer", systemImage: "tag.fill")
-                            .font(.headline)
-                            .foregroundColor(.white)
-                            .frame(maxWidth: .infinity)
-                            .padding()
-                            .background(Color.green)
-                            .cornerRadius(12)
-                    }
-                } else if !post.isRequest && post.userId != firebase.currentUser?.id {
-                    Button(action: {
-                        // TODO: Implement book service functionality
-                    }) {
-                        Label("Book Service", systemImage: "calendar.badge.plus")
-                            .font(.headline)
-                            .foregroundColor(.white)
-                            .frame(maxWidth: .infinity)
-                            .padding()
-                            .background(Color.green)
-                            .cornerRadius(12)
-                    }
-                }
             }
             .padding()
             .background(
                 Color(.systemBackground)
-                    .shadow(color: .black.opacity(0.1), radius: 10, x: 0, y: -5)
+                    .shadow(color: Color.black.opacity(0.1), radius: 10, x: 0, y: -5)
             )
         }
     }
     
     // MARK: - Helper Functions
-    
-    private func loadPosterInfo() async {
-        let userId = post.userId
-        
-        do {
-            let document = try await Firestore.firestore()
-                .collection("users")
-                .document(userId)
-                .getDocument()
-            
-            if document.exists {
-                posterInfo = try? document.data(as: User.self)
-                posterInfo?.id = document.documentID
-            }
-        } catch {
-            print("Error loading poster info: \(error)")
-        }
-    }
-    
-    private func checkSaveStatus() async {
-        if let postId = post.id {
-            isSaved = await firebase.isItemSaved(itemId: postId, type: .post)
-        }
-    }
-    
-    private func toggleSave() {
-        guard let postId = post.id else { return }
-        
-        Task {
-            do {
-                isSaved = try await firebase.togglePostSave(postId)
-            } catch {
-                print("Error toggling save: \(error)")
-            }
-        }
-    }
     
     private func categoryIcon(for category: ServiceCategory) -> String {
         switch category {
@@ -487,56 +392,87 @@ struct PostDetailView: View {
         }
     }
     
-    private func deletePost() async {
-        guard let postId = post.id else { return }
+    private func formatDate(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .none
+        return formatter.string(from: date)
+    }
+    
+    private func loadPosterInfo() async {
+        do {
+            posterInfo = try await firebase.loadUserWithCache(userId: post.userId)
+        } catch {
+            print("Error loading poster info: \(error)")
+        }
+    }
+    
+    private func checkSaveStatus() async {
+        guard let userId = firebase.currentUser?.id else { return }
         
+        do {
+            let savedItems = try await firebase.db.collection("savedItems")
+                .whereField("userId", isEqualTo: userId)
+                .whereField("itemId", isEqualTo: post.id ?? "")
+                .whereField("itemType", isEqualTo: "post")
+                .getDocuments()
+            
+            isSaved = !savedItems.documents.isEmpty
+        } catch {
+            print("Error checking save status: \(error)")
+        }
+    }
+    
+    private func toggleSave() {
+        guard let userId = firebase.currentUser?.id,
+              let postId = post.id else { return }
+        
+        Task {
+            do {
+                if isSaved {
+                    // Remove from saved
+                    let savedItems = try await firebase.db.collection("savedItems")
+                        .whereField("userId", isEqualTo: userId)
+                        .whereField("itemId", isEqualTo: postId)
+                        .getDocuments()
+                    
+                    for document in savedItems.documents {
+                        try await document.reference.delete()
+                    }
+                    
+                    isSaved = false
+                } else {
+                    // Add to saved
+                    let savedItem = SavedItem(
+                        userId: userId,
+                        itemId: postId,
+                        itemType: .post
+                    )
+                    
+                    try firebase.db.collection("savedItems").addDocument(from: savedItem)
+                    isSaved = true
+                }
+            } catch {
+                print("Error toggling save: \(error)")
+            }
+        }
+    }
+    
+    private func deletePost() async {
         isDeleting = true
         
         do {
-            try await firebase.deletePost(postId)
+            guard let postId = post.id else { return }
+            try await firebase.db.collection("posts").document(postId).delete()
             dismiss()
         } catch {
             print("Error deleting post: \(error)")
             isDeleting = false
         }
     }
-    
-    private var yearFormatter: DateFormatter {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "MMM yyyy"
-        return formatter
-    }
 }
 
-// MARK: - Supporting Views
-
-struct CategoryBadge: View {
-    let category: ServiceCategory
-    
-    var body: some View {
-        Text(category.displayName)
-            .font(.caption)
-            .fontWeight(.medium)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
-            .background(Color.blue.opacity(0.1))
-            .foregroundColor(.blue)
-            .cornerRadius(12)
-    }
-}
-
-struct RequestBadge: View {
-    var body: some View {
-        Text("REQUEST")
-            .font(.caption)
-            .fontWeight(.bold)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
-            .background(Color.orange.opacity(0.1))
-            .foregroundColor(.orange)
-            .cornerRadius(12)
-    }
-}
+// MARK: - Supporting Views (No duplicates)
 
 struct UserProfileImage: View {
     let imageURL: String?
@@ -571,7 +507,6 @@ struct UserProfileImage: View {
     }
 }
 
-// RENAMED FROM ActionButton TO PostActionButton
 struct PostActionButton: View {
     let icon: String
     let title: String
@@ -596,29 +531,5 @@ struct PostActionButton: View {
     }
 }
 
-struct PostDetailStarRatingView: View {
-    let rating: Double
-    let maxRating: Int
-    
-    var body: some View {
-        HStack(spacing: 2) {
-            ForEach(1...maxRating, id: \.self) { index in
-                Image(systemName: index <= Int(rating) ? "star.fill" : "star")
-                    .font(.caption)
-                    .foregroundColor(.orange)
-            }
-        }
-    }
-}
-
-// MARK: - Sheet Views
-
-struct ShareSheet: UIViewControllerRepresentable {
-    let items: [Any]
-    
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
-    }
-    
-    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
-}
+// Note: ShareSheet removed - using UnifiedShareSheet from SharedComponents.swift
+// Note: StarRatingView removed - using UnifiedStarRatingView from SharedComponents.swift
